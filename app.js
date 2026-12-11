@@ -473,6 +473,9 @@
     var i, j, s, d;
     // 预约流程（Coser 侧）当前选中的场次：可能属于任一服务方
     var bkS = state.sessions[state.booking.sessionIndex] || null;
+    // Coser 是客人角色：不产生、不统计、不返回任何收入数据
+    var isCoser = isCoserRole();
+    var coserView = isCoser || ['myOrders', 'mySessionOrders'].indexOf(state.page) >= 0;
 
     // 身份
     vm.role = state.role;
@@ -653,7 +656,7 @@
         statusClass: st.cls, statusText: st.text,
         bookingDayText: o.day, sessionRange: ss ? rangeText(ss.startDate, ss.endDate) : '',
         character: o.character, time: (ss && ss.days[o.day] && ss.days[o.day][o.slotIndex]) ? ss.days[o.day][o.slotIndex].start : '',
-        package: o.packageName, amountText: o.total,
+        package: o.packageName,
         providerLabel: providerLabelOf(ss), photographerCn: providerCnOf(ss)
       };
     });
@@ -670,8 +673,7 @@
         bookingDayText: o.day, character: o.character,
         time: (ss && ss.days[o.day] && ss.days[o.day][o.slotIndex]) ? ss.days[o.day][o.slotIndex].start : '',
         package: o.packageName + (o.countText ? ' · ' + o.countText : ''),
-        providerLabel: providerLabelOf(ss), photographerCn: providerCnOf(ss),
-        amountText: o.total, cancelled: o.cancelled
+        providerLabel: providerLabelOf(ss), photographerCn: providerCnOf(ss), cancelled: o.cancelled
       };
     });
     vm.historyMyOrders = mine.filter(function (o) { return o.cancelled; }).map(function (o, idx) {
@@ -682,8 +684,7 @@
         serviceClass: o.service, serviceText: o.service === 'makeup' ? '化妆' : '拍摄',
         statusClass: st.cls, statusText: st.text,
         bookingDayText: o.day, character: o.character, time: '', package: o.packageName,
-        providerLabel: providerLabelOf(ss), photographerCn: providerCnOf(ss),
-        amountText: o.total, cancelled: true
+        providerLabel: providerLabelOf(ss), photographerCn: providerCnOf(ss), cancelled: true
       };
     });
     if (state.page === 'mySessionOrders') {
@@ -769,13 +770,34 @@
         dayText: dOrder.day,
         time: (ds && ds.days[dOrder.day] && ds.days[dOrder.day][dOrder.slotIndex]) ? (ds.days[dOrder.day][dOrder.slotIndex].start + '—' + ds.days[dOrder.day][dOrder.slotIndex].end) : '',
         package: dOrder.packageName + (dOrder.countText ? ' · ' + dOrder.countText : ''),
-        countDetail: dOrder.countText, incomeText: orderIncome(dOrder), amountText: dOrder.total,
+        countDetail: dOrder.countText,
+        incomeText: coserView ? '' : orderIncome(dOrder),
+        amountText: coserView ? '' : dOrder.total,
         cancelled: dOrder.cancelled, cancelText: dOrder.cancelled ? '该订单已取消，未退还部分计入收入' : '',
         answersList: dOrder.answers || [],
         providerLabel: providerLabelOf(ds), photographerCn: providerCnOf(ds)
       };
     } else {
       vm.detailOrder = null;
+    }
+
+    // Coser 身份兜底：收入与经营统计一律不产生、不返回
+    if (isCoser) {
+      ['sessionOrders', 'sessionOrderCards', 'activeDayGroups', 'historyDayGroups', 'orderDayTabs']
+        .forEach(function (k) { vm[k] = []; });
+      vm.incomeTotal = 0;
+      // 服务方页面即便被强制渲染，也只给空壳，不含任何场次与订单
+      if (PROVIDER_PAGES.indexOf(state.page) >= 0) {
+        ['sessionCards', 'activeSessionCards', 'historySessionCards', 'activeOrderSessionCards',
+          'historyOrderSessionCards', 'slots'].forEach(function (k) { vm[k] = []; });
+        vm.sessionName = '';
+        vm.sessionPlace = '';
+        vm.sessionCode = '';
+        vm.sessionPlanText = '';
+        vm.dateRange = '';
+        vm.orderSessionName = '';
+        vm.orderSessionRange = '';
+      }
     }
 
     // 合并状态
@@ -787,14 +809,19 @@
   var appEl = document.getElementById('app');
   var railEl = document.getElementById('railNav');
 
+  /* 服务方专属页面：Coser 身份不得进入，避免看到收入、他人订单与经营配置 */
+  var PROVIDER_PAGES = ['home', 'sessionForm', 'packages', 'schedule', 'orders', 'sessionOrders'];
+
+  function isCoserRole() { return state.role === 'coser'; }
+
   var RAIL = [
     { page: 'identity', label: '身份选择' },
-    { page: 'home', label: '服务方首页' },
-    { page: 'sessionForm', label: '创建 / 编辑场次' },
-    { page: 'packages', label: '套餐 / 须知 / 问题' },
-    { page: 'schedule', label: '场次排期' },
-    { page: 'orders', label: '我的订单（服务方）' },
-    { page: 'sessionOrders', label: '场次订单与收入' },
+    { page: 'home', label: '服务方首页', provider: true },
+    { page: 'sessionForm', label: '创建 / 编辑场次', provider: true },
+    { page: 'packages', label: '套餐 / 须知 / 问题', provider: true },
+    { page: 'schedule', label: '场次排期', provider: true },
+    { page: 'orders', label: '我的订单（服务方）', provider: true },
+    { page: 'sessionOrders', label: '场次订单与收入', provider: true },
     { page: 'coserHome', label: 'Coser 预约首页' },
     { page: 'photographerPreview', label: '档期预览' },
     { page: 'booking', label: '填写预约' },
@@ -809,7 +836,9 @@
     appEl.innerHTML = '';
     renderList(tpl.content.childNodes, vm, appEl);
 
-    railEl.innerHTML = RAIL.map(function (it) {
+    railEl.innerHTML = RAIL.filter(function (it) {
+      return !it.provider || !isCoserRole();
+    }).map(function (it) {
       return '<button class="nav-item ' + (state.page === it.page ? 'active' : '') + '" data-nav="' + it.page + '">' +
         it.label + '</button>';
     }).join('');
@@ -898,6 +927,10 @@
     },
     go: function (d) {
       var target = d.page;
+      if (PROVIDER_PAGES.indexOf(target) >= 0 && isCoserRole()) {
+        toast('Coser 身份不进入服务方页面');
+        target = 'coserHome';
+      }
       if (target === state.page) return;
       state.sheetShow = false;
       state.stack.push(state.page);
@@ -907,7 +940,10 @@
       if (target === 'myOrders') state.historyOpen = false;
       render();
     },
-    goOrders: function () { handlers.go({ page: 'orders' }); },
+    goOrders: function () {
+      // 订单 tab 按角色分流：Coser 只能进自己的订单，服务方进脚本方订单
+      handlers.go({ page: isCoserRole() ? 'myOrders' : 'orders' });
+    },
     goMyOrders: function () { handlers.go({ page: 'myOrders' }); },
 
     openSheet: function (d) {
@@ -1382,6 +1418,7 @@
 
     /* ---- 订单（服务方） ---- */
     openSessionOrders: function (d) {
+      if (isCoserRole()) return toast('Coser 身份不进入服务方页面');
       state.orderSessionIndex = Number(d.i);
       state.currentOrderDay = '';
       handlers.go({ page: 'sessionOrders' });
@@ -1647,6 +1684,7 @@
   // 全局重试启动
   window.addEventListener('hashchange', function () {
     var target = location.hash.replace('#', '');
+    if (PROVIDER_PAGES.indexOf(target) >= 0 && isCoserRole()) target = 'coserHome';
     if (RAIL.some(function (r) { return r.page === target; })) {
       if (['schedule', 'orders', 'sessionOrders'].indexOf(target) >= 0 && !state.role) state.role = 'photo';
       if (['sessionForm', 'packages', 'schedule', 'orders', 'sessionOrders'].indexOf(target) >= 0) resetProviderView();
