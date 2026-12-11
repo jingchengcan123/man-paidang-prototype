@@ -114,7 +114,14 @@ def web_overrides(text):
 
 
 def main():
-    wxml = open(os.path.join(SRC, 'pages', 'app', 'app.wxml'), encoding='utf-8').read()
+    wxml_path = os.path.join(SRC, 'pages', 'app', 'app.wxml')
+    if not os.path.exists(wxml_path):
+        # 单独 clone 本仓库时没有小程序源码：template.js / wxss.css 已随仓库提供，无需生成
+        print('未找到小程序源码：' + os.path.normpath(SRC))
+        print('本仓库已包含生成好的 template.js 与 wxss.css，可直接运行 index.html；')
+        print('仅当要与小程序最新代码同步时，才需要把 comic-photo-miniapp 放在同级目录后重跑本脚本。')
+        return
+    wxml = open(wxml_path, encoding='utf-8').read()
     css = open(os.path.join(SRC, 'app.wxss'), encoding='utf-8').read()
     page_css_path = os.path.join(SRC, 'pages', 'app', 'app.wxss')
     if os.path.exists(page_css_path):

@@ -45,11 +45,33 @@ man-paidang-web/
 └── screenshots/     # 与原版对照的界面截图
 ```
 
-需要同步小程序最新代码时：
+本仓库已经包含生成好的 `template.js` 与 `wxss.css`，**clone 后不需要跑构建**，直接打开 `index.html` 即可。
+
+只有当你要和小程序最新代码同步时，才需要把小程序工程放在同级目录（`../comic-photo-miniapp`）再执行：
 
 ```bash
-python build.py     # 读取 ../comic-photo-miniapp 的 wxml / wxss
+python build.py     # 读取 ../comic-photo-miniapp 的 wxml / wxss 重新生成
 ```
+
+找不到源码时脚本只会给出提示并退出，不会影响仓库里已有的生成结果。
+
+---
+
+## 界面预览
+
+| 身份选择 | 服务方首页 | 场次排期 |
+| --- | --- | --- |
+| <img src="screenshots/01-身份选择.png" width="220" alt="身份选择"> | <img src="screenshots/03-首页.png" width="220" alt="服务方首页"> | <img src="screenshots/06-场次排期.png" width="220" alt="场次排期"> |
+
+全部 8 张见 `screenshots/`。
+
+---
+
+## 使用说明
+
+- 演示数据存在浏览器本地，执行 `localStorage.clear()` 后刷新即可恢复初始数据。
+- 左侧导航用于快速跳页；页面内的操作流程与小程序一致。
+- 仓库暂未附 LICENSE，如需对外复用请先与作者确认授权。
 
 ---
 
