@@ -1,0 +1,1443 @@
+/* 漫拍档 · 网页版高保真原型
+   界面结构来自小程序真实 app.wxml，样式来自 app.wxss（rpx -> px 换算），
+   本文件只补：模板渲染、状态、事件。 */
+
+(function () {
+  'use strict';
+
+  /* ============ 1. 极简 WXML 渲染器 ============ */
+  var tpl = document.createElement('template');
+  tpl.innerHTML = window.__WXML__;
+
+  var exprCache = {};
+  function evalExpr(expr, scope) {
+    var fn = exprCache[expr];
+    if (!fn) {
+      try {
+        fn = new Function('s', 'with (s) { return (' + expr + '); }');
+      } catch (e) {
+        fn = function () { return ''; };
+      }
+      exprCache[expr] = fn;
+    }
+    try { return fn(scope); } catch (e) { return ''; }
+  }
+
+  var MUSTACHE = /\{\{([\s\S]*?)\}\}/g;
+  function interp(str, scope) {
+    if (str.indexOf('{{') < 0) return str;
+    return str.replace(MUSTACHE, function (_, expr) {
+      var v = evalExpr(expr, scope);
+      return v === undefined || v === null || v === false ? '' : String(v);
+    });
+  }
+  function hasMustache(str) { return str.indexOf('{{') >= 0; }
+
+  function camel(name) {
+    return name.replace(/-([a-z])/g, function (_, c) { return c.toUpperCase(); });
+  }
+
+  function datasetOf(el) {
+    var out = {};
+    for (var i = 0; i < el.attributes.length; i++) {
+      var a = el.attributes[i];
+      if (a.name.indexOf('data-') === 0) out[camel(a.name.slice(5))] = a.value;
+    }
+    return out;
+  }
+
+  function tagNameOf(node) {
+    return node.tagName.toLowerCase();
+  }
+
+  // 渲染一组兄弟节点（处理 wx:if / elif / else 链）
+  function renderList(nodes, scope, parent) {
+    var chainMatched = null;
+    for (var i = 0; i < nodes.length; i++) {
+      var node = nodes[i];
+      if (node.nodeType === 3) {
+        var t = node.nodeValue;
+        if (t.trim()) {
+          parent.appendChild(document.createTextNode(interp(t, scope)));
+          chainMatched = null;
+        }
+        continue;
+      }
+      if (node.nodeType !== 1) continue;
+
+      var isIf = node.hasAttribute('wx:if');
+      var isElif = node.hasAttribute('wx:elif');
+      var isElse = node.hasAttribute('wx:else');
+      var val = node.getAttribute('wx:if') || node.getAttribute('wx:elif') || '';
+
+      if (isIf) {
+        chainMatched = !!evalExpr(stripBraces(val), scope);
+        if (chainMatched) renderElement(node, scope, parent);
+        continue;
+      }
+      if (isElif) {
+        if (chainMatched === false) {
+          chainMatched = !!evalExpr(stripBraces(val), scope);
+          if (chainMatched) renderElement(node, scope, parent);
+        }
+        continue;
+      }
+      if (isElse) {
+        if (chainMatched === false) {
+          chainMatched = true;
+          renderElement(node, scope, parent);
+        }
+        continue;
+      }
+      chainMatched = null;
+      renderElement(node, scope, parent);
+    }
+  }
+
+  function stripBraces(v) {
+    var m = /^\s*\{\{([\s\S]*)\}\}\s*$/.exec(v || '');
+    return m ? m[1] : "'" + String(v || '').replace(/'/g, "\\'") + "'";
+  }
+
+  function renderElement(node, scope, parent) {
+    var forExpr = node.getAttribute('wx:for');
+    if (forExpr) {
+      var list = evalExpr(stripBraces(forExpr), scope) || [];
+      var itemName = node.getAttribute('wx:for-item') || 'item';
+      var indexName = node.getAttribute('wx:for-index') || 'index';
+      for (var k = 0; k < list.length; k++) {
+        var clone = node.cloneNode(true);
+        clone.removeAttribute('wx:for');
+        clone.removeAttribute('wx:for-item');
+        clone.removeAttribute('wx:for-index');
+        var s = Object.create(scope);
+        s[itemName] = list[k];
+        s[indexName] = k;
+        renderElement(clone, s, parent);
+      }
+      return;
+    }
+
+    var tag = tagNameOf(node);
+    var el;
+    if (tag === 'canvas') {
+      el = document.createElement('canvas');
+    } else {
+      el = document.createElement(tag);
+    }
+
+    // 属性
+    for (var i = 0; i < node.attributes.length; i++) {
+      var attr = node.attributes[i];
+      var name = attr.name;
+      if (name.indexOf('wx:') === 0 || name.indexOf('bind') === 0 || name.indexOf('catch') === 0) continue;
+      var raw = attr.value;
+      var value = hasMustache(raw) ? interp(raw, scope) : raw;
+      if (name === 'disabled') {
+        if (value === 'true' || value === '1') el.setAttribute('disabled', '');
+        continue;
+      }
+      el.setAttribute(name, value);
+    }
+
+    // 事件
+    bindEvents(node, el, scope);
+
+    // 输入框值
+    if (tag === 'input' || tag === 'textarea') {
+      var v = el.getAttribute('value');
+      if (v != null) el.value = v;
+    }
+
+    renderList(node.childNodes, scope, el);
+    parent.appendChild(el);
+  }
+
+  function bindEvents(node, el, scope) {
+    for (var i = 0; i < node.attributes.length; i++) {
+      var attr = node.attributes[i];
+      var n = attr.name;
+      if (n.indexOf('bind') !== 0 && n.indexOf('catch') !== 0) continue;
+      var type = n.replace(/^(bind|catch)/, '');
+      var handlerName = attr.value;
+      var stop = n.indexOf('catch') === 0;
+      var evt = type === 'tap' ? 'click' : (type === 'input' ? 'input' : (type === 'change' ? 'change' : (type === 'confirm' ? 'keydown' : type)));
+      (function (handlerName, stop, type) {
+        el.addEventListener(evt, function (e) {
+          if (stop) e.stopPropagation();
+          if (type === 'confirm') {
+            if (e.key !== 'Enter') return;
+          }
+          var fn = handlers[handlerName];
+          var payload = datasetOf(el);
+          if (type === 'input' || type === 'change') payload.value = e.target.value;
+          if (type === 'tap') payload._event = e;
+          if (typeof fn === 'function') fn(payload, e);
+        });
+      })(handlerName, stop, type);
+    }
+  }
+
+  /* ============ 2. 数据 ============ */
+  var KEY = 'mpd_web_v1';
+
+  function seed() {
+    var today = new Date();
+    function fmt(d) {
+      return d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0');
+    }
+    var s1 = new Date(today.getTime() + 9 * 864e5);
+    var s2 = new Date(today.getTime() + 14 * 864e5);
+    var s3 = new Date(today.getTime() + 15 * 864e5);
+    var p1 = new Date(today.getTime() - 21 * 864e5);
+    var p2 = new Date(today.getTime() - 20 * 864e5);
+
+    function days(a, b) {
+      var out = {};
+      var cur = new Date(a + 'T00:00:00');
+      var end = new Date(b + 'T00:00:00');
+      while (cur <= end) {
+        out[fmt(cur)] = [{ start: '10:00', end: '10:30' }, { start: '11:00', end: '11:30' }];
+        cur = new Date(cur.getTime() + 864e5);
+      }
+      return out;
+    }
+
+    return {
+      loading: false,
+      bootError: '',
+      page: 'identity',
+      stack: [],
+      role: '',
+      myCn: '',
+      cnDraft: '',
+      navTopPx: 0,
+      viewportScrollTop: 0,
+      tabActive: 'home',
+      sessionHistoryOpen: false,
+      historyOpen: false,
+      sessionEdit: -1,
+      formName: '', formStart: '', formEnd: '', formPlace: '', formNote: '', formPlanName: '默认方案',
+      copyScheduleLabel: '',
+      activePlan: '默认方案',
+      planNames: ['默认方案'],
+      plans: {
+        '默认方案': [
+          { id: 'p1', name: '调色', price: 199, counts: [{ id: 'c1', count: '6', price: 199 }, { id: 'c2', count: '9', price: 299 }] },
+          { id: 'p2', name: '精修', price: 399, counts: [{ id: 'c3', count: '6', price: 399 }, { id: 'c4', count: '9', price: 599 }] }
+        ]
+      },
+      sessions: [
+        {
+          id: 's1', name: '冬ComiC 圣诞场', startDate: fmt(s1), endDate: fmt(s3),
+          place: '上海新国际博览中心', plan: '默认方案', code: 'K7M2QX', note: '',
+          days: days(fmt(s1), fmt(s3))
+        },
+        {
+          id: 's2', name: '萤火虫动漫嘉年华', startDate: fmt(p1), endDate: fmt(p2),
+          place: '广州保利世贸博览馆', plan: '默认方案', code: 'B3NR8T', note: '',
+          days: days(fmt(p1), fmt(p2))
+        }
+      ],
+      noticeText: '1. 请提前 10 分钟到场，迟到超过 20 分钟视为放弃。\n2. 定金支付后锁定档期，尾款现场结清。\n3. 因个人原因取消，定金不予退还。',
+      noticeImages: [],
+      questions: [
+        { id: 'q1', text: '你希望的拍摄风格？', type: 'text', options: [], required: false, image: '' },
+        { id: 'q2', text: '亮调还是暗调', type: 'choice', options: ['亮调', '暗调'], required: false, image: '' }
+      ],
+      customDepositMode: 'percent',
+      customDepositValue: '30',
+      codeInput: '',
+      activeSession: 0,
+      activeScheduleDate: '',
+      orderSessionIndex: 0,
+      currentOrderDay: '',
+      providerSwipeId: '',
+      swipeOrderId: '',
+      slotDraft: {},
+      orders: [
+        {
+          id: 'o1', sessionId: 's1', day: fmt(s1), slotIndex: 0, code: 'K7M2QX',
+          cn: '阿柚', character: '明日香', countText: '9 张', packageName: '精修',
+          total: 599, deposit: 180, paid: true, balance: false, refund: 0, cancelled: false,
+          service: 'photo', answers: [{ q: '你希望的拍摄风格？', a: '外景自然光' }]
+        },
+        {
+          id: 'o2', sessionId: 's1', day: fmt(s1), slotIndex: 1, code: 'K7M2QX',
+          cn: '小满', character: '绫波丽', countText: '6 张', packageName: '调色',
+          total: 199, deposit: 60, paid: false, balance: false, refund: 0, cancelled: false,
+          service: 'photo', answers: []
+        },
+        {
+          id: 'o3', sessionId: 's2', day: fmt(p1), slotIndex: 0, code: 'B3NR8T',
+          cn: 'Kira', character: '初音未来', countText: '9 张', packageName: '精修',
+          total: 599, deposit: 180, paid: true, balance: true, refund: 0, cancelled: false,
+          service: 'photo', answers: [{ q: '亮调还是暗调', a: '亮调' }]
+        }
+      ],
+      booking: { sessionIndex: -1, day: '', slotIndex: -1, packageName: '', countLabel: '', cn: '', character: '', answers: [], consent: false },
+      sheetShow: false, sheetType: '', sheetTitle: '',
+      sheetData: {},
+      toastShow: false, toastText: '',
+      paidToggle: false, balanceToggle: false,
+      cancelRefund: true, cancelAmountInput: '',
+      detailOrderId: '',
+      planTarget: 'packages', planEditing: false, planEditValue: '', planEditName: '', planInput: '',
+      planSwipeIndex: -1, planSelected: '', planSessionIndex: -1,
+      pkgNameEditPi: -1, pkgNameEditValue: '',
+      newQRequired: false, questionInput: '', newQType: 'text', newQOptions: [], newQOptionInput: '', questionImage: '', qEditIndex: -1,
+      optCountInput: '', optPriceInput: '', optEditCi: -1, pkgPriceInput: '', pkgNameInput: '',
+      countChoice: '', customCountInput: '', countOptions: [], availableSlots: [],
+      codeInput: ''
+    };
+  }
+
+  var state;
+  try {
+    var saved = localStorage.getItem(KEY);
+    state = saved ? JSON.parse(saved) : seed();
+    if (!state || !state.sessions) state = seed();
+  } catch (e) { state = seed(); }
+
+  function save() {
+    try { localStorage.setItem(KEY, JSON.stringify(state)); } catch (e) { /* ignore */ }
+  }
+
+  function toast(text) {
+    state.toastShow = true;
+    state.toastText = text;
+    render();
+    clearTimeout(toast.timer);
+    toast.timer = setTimeout(function () {
+      state.toastShow = false;
+      render();
+    }, 1600);
+  }
+
+  /* ============ 3. 派生数据 ============ */
+  function pad(n) { return String(n).padStart(2, '0'); }
+  function todayStr() {
+    var d = new Date();
+    return d.getFullYear() + '-' + pad(d.getMonth() + 1) + '-' + pad(d.getDate());
+  }
+  function rangeText(a, b) {
+    if (!a) return '';
+    if (a === b) return a;
+    return a + ' — ' + b;
+  }
+  function dayShort(d) { return d ? d.slice(5).replace('-', '.') : ''; }
+  function weekday(d) {
+    var names = ['周日', '周一', '周二', '周三', '周四', '周五', '周六'];
+    var t = new Date(d + 'T00:00:00');
+    return isNaN(t.getTime()) ? '' : names[t.getDay()];
+  }
+
+  function orderIncome(o) {
+    if (o.cancelled) return Math.max(0, (o.paid ? o.deposit : 0) + (o.balance ? o.total - o.deposit : 0) - (o.refund || 0));
+    return (o.paid ? o.deposit : 0) + (o.balance ? o.total - o.deposit : 0);
+  }
+  function statusOf(o) {
+    if (o.cancelled) return { text: '已取消', cls: 'cancelled' };
+    if (o.paid && o.balance) return { text: '已完成', cls: 'balance' };
+    if (o.paid) return { text: '已交定金', cls: 'paid' };
+    return { text: '待确认定金', cls: 'pending' };
+  }
+
+  function buildVm() {
+    var vm = {};
+    var i, j, s, d;
+
+    // 身份
+    vm.role = state.role;
+    vm.identity = state.role === 'mua' ? 'mua' : 'photo';
+    vm.roleLabel = state.role === 'photo' ? '摄影师' : (state.role === 'mua' ? '化妆师' : (state.role === 'coser' ? 'Coser' : ''));
+    vm.roleIcon = state.role === 'coser' ? 'ico-user-a' : (state.role === 'mua' ? 'ico-brush' : 'ico-camera');
+
+    // 页面框架
+    vm.page = state.page;
+    vm.loading = state.loading;
+    vm.bootError = state.bootError;
+    vm.navTopPx = 0;
+    vm.viewportScrollTop = 0;
+    vm.showTabbar = ['home', 'orders', 'profile', 'coserHome', 'myOrders'].indexOf(state.page) >= 0;
+    vm.showBack = ['sessionForm', 'schedule', 'packages', 'orders', 'sessionOrders', 'photographerPreview', 'booking', 'mySessionOrders', 'myCn'].indexOf(state.page) >= 0;
+    vm.tabActive = state.page === 'profile' ? 'profile' : (['orders', 'sessionOrders', 'myOrders', 'mySessionOrders'].indexOf(state.page) >= 0 ? 'orders' : 'home');
+
+    // 场次卡片
+    var cards = state.sessions.map(function (s, idx) {
+      var booked = state.orders.filter(function (o) { return o.sessionId === s.id && !o.cancelled; }).length;
+      return {
+        i: idx, name: s.name, range: rangeText(s.startDate, s.endDate),
+        place: s.place, planText: s.plan, codeText: s.code, booked: booked, endDate: s.endDate
+      };
+    });
+    var today = todayStr();
+    vm.sessionCards = cards;
+    vm.activeSessionCards = cards.filter(function (c) { return c.endDate >= today; });
+    vm.historySessionCards = cards.filter(function (c) { return c.endDate < today; });
+    vm.sessionHistoryOpen = state.sessionHistoryOpen;
+
+    // 当前场次
+    s = state.sessions[state.activeSession] || state.sessions[0] || null;
+    vm.sessionName = s ? s.name : '';
+    vm.sessionPlace = s ? s.place : '';
+    vm.sessionCode = s ? s.code : '';
+    vm.sessionPlanText = s ? s.plan : '';
+    vm.dateRange = s ? rangeText(s.startDate, s.endDate) : '';
+    var dates = s ? Object.keys(s.days) : [];
+    vm.dates = dates;
+    vm.activeScheduleDate = state.activeScheduleDate && dates.indexOf(state.activeScheduleDate) >= 0 ? state.activeScheduleDate : (dates[0] || '');
+    state.activeScheduleDate = vm.activeScheduleDate;
+    // 档期预览 / 填写预约：时段以预约选中的日期为准
+    if ((state.page === 'photographerPreview' || state.page === 'booking') && state.booking.day) {
+      vm.activeScheduleDate = state.booking.day;
+    }
+    vm.dateShort = vm.activeScheduleDate ? (vm.activeScheduleDate + ' ' + weekday(vm.activeScheduleDate)) : '';
+
+    // 排期表行
+    var rows = [];
+    if (s && s.days[vm.activeScheduleDate]) {
+      s.days[vm.activeScheduleDate].forEach(function (slot, idx) {
+        var order = state.orders.filter(function (o) {
+          return o.sessionId === s.id && o.day === vm.activeScheduleDate && o.slotIndex === idx && !o.cancelled;
+        })[0];
+        var draft = (state.slotDraft || {})[s.id + '|' + vm.activeScheduleDate + '|' + idx] || {};
+        rows.push({
+          index: idx, start: slot.start, end: slot.end,
+          cn: draft.cn !== undefined ? draft.cn : (order ? order.cn : ''),
+          cnInput: draft.cn !== undefined ? draft.cn : (order ? order.cn : ''), cnPlaceholder: '填写 CN',
+          characterInput: draft.character !== undefined ? draft.character : (order ? order.character : ''), characterPlaceholder: '角色名',
+          countInput: draft.countNote !== undefined ? draft.countNote : (order ? order.countText : ''), countPlaceholder: state.role === 'mua' ? '妆面' : '张数',
+          depositInput: draft.deposit !== undefined ? draft.deposit : (order && order.paid ? String(order.deposit) : ''), depositPlaceholder: '定金',
+          balanceInput: draft.balance !== undefined ? draft.balance : (order && order.balance ? String(order.total - order.deposit) : ''), balancePlaceholder: '尾款'
+        });
+      });
+    }
+    vm.slots = rows;
+    vm.schCountLabel = state.role === 'mua' ? '妆面' : '张数';
+
+    vm.copyDayOptions = dates.filter(function (x) { return x !== vm.activeScheduleDate; }).map(function (x) {
+      return { date: x, label: x + ' ' + weekday(x) };
+    });
+
+    // 套餐
+    vm.activePlanName = state.activePlan;
+    var planItems = state.plans[state.activePlan] || [];
+    vm.packageRows = planItems.map(function (p, idx) {
+      return {
+        i: idx, id: p.id, name: p.name, price: p.price, priceText: p.price,
+        countRows: (p.counts || []).map(function (c) { return { label: String(c.count) + ' 张', priceText: c.price, count: c.count }; })
+      };
+    });
+    vm.pkgNameEditPi = state.pkgNameEditPi;
+    vm.pkgNameEditValue = state.pkgNameEditValue;
+
+    // 须知 / 问题
+    vm.noticeText = state.noticeText;
+    vm.noticeImages = state.noticeImages;
+    vm.questionRows = state.questions.map(function (q, idx) {
+      return {
+        i: idx, text: q.text, image: q.image,
+        desc: (q.required ? '必填' : '选填') + ' · ' + (q.type === 'choice' ? '选择题 · ' + q.options.join(' / ') : '填空题'),
+        canUp: idx > 0, canDown: idx < state.questions.length - 1
+      };
+    });
+    vm.customDepositMode = state.customDepositMode;
+    vm.customDepositValue = state.customDepositValue;
+
+    // 订单列表（服务方）
+    var orderCards = state.sessions.map(function (s2, idx) {
+      var n = state.orders.filter(function (o) { return o.sessionId === s2.id && !o.cancelled; }).length;
+      return {
+        i: idx, name: s2.name, count: n, range: rangeText(s2.startDate, s2.endDate),
+        place: s2.place, code: s2.code, endDate: s2.endDate
+      };
+    });
+    vm.activeOrderSessionCards = orderCards.filter(function (c) { return c.endDate >= today; });
+    vm.historyOrderSessionCards = orderCards.filter(function (c) { return c.endDate < today; });
+    vm.historyOpen = state.historyOpen;
+
+    var os = state.sessions[state.orderSessionIndex] || state.sessions[0] || null;
+    vm.orderSessionName = os ? os.name : '';
+    vm.orderSessionRange = os ? rangeText(os.startDate, os.endDate) : '';
+    var osOrders = os ? state.orders.filter(function (o) { return o.sessionId === os.id; }) : [];
+    vm.incomeTotal = osOrders.reduce(function (sum, o) { return sum + orderIncome(o); }, 0);
+
+    function orderCardVO(o, idx) {
+      var st = statusOf(o);
+      return {
+        id: o.id, index: idx, code: o.code, cn: o.cn, character: o.character,
+        time: (os && os.days[o.day] && os.days[o.day][o.slotIndex]) ? (os.days[o.day][o.slotIndex].start + '—' + os.days[o.day][o.slotIndex].end) : '',
+        package: o.packageName + (o.countText ? ' · ' + o.countText : ''),
+        statusText: st.text, statusClass: st.cls,
+        incomeText: orderIncome(o), amountText: o.total,
+        serviceClass: o.service, serviceText: o.service === 'makeup' ? '化妆' : '拍摄',
+        cancelled: o.cancelled, deletable: o.cancelled && orderIncome(o) === 0,
+        providerLabel: '摄影师', photographerCn: state.role === 'photo' ? state.myCn : 'JING'
+      };
+    }
+    vm.sessionOrders = osOrders;
+    vm.sessionOrderCards = osOrders.map(orderCardVO);
+
+    // DAY 分组
+    var dayKeys = os ? Object.keys(os.days).filter(function (k) { return os.days[k].length; }) : [];
+    vm.orderDayTabs = dayKeys.map(function (k, idx) { return { i: idx, label: 'DAY' + (idx + 1), date: k.slice(5) }; });
+    var curDay = state.currentOrderDay || (dayKeys[0] || '');
+    vm.currentOrderDay = dayKeys.indexOf(curDay) >= 0 ? curDay : (dayKeys[0] || '');
+    state.currentOrderDay = vm.currentOrderDay;
+    var dayIdx = dayKeys.indexOf(vm.currentOrderDay);
+    vm.activeDayGroups = dayCardsFor(vm.currentOrderDay, freshOrderCards);
+    vm.historyDayGroups = dayCsForHistory();
+    function freshOrderCards() {
+      return osOrders.filter(function (o) { return !o.cancelled; }).map(function (o) {
+        return orderCardVO(o, osOrders.indexOf(o));
+      });
+    }
+    function dayCardsFor(day, cardsAll) {
+      var list = osOrders.filter(function (o) { return o.day === day; }).map(function (o) { return orderCardVO(o, osOrders.indexOf(o)); });
+      return list.length ? [{ key: day, orders: list }] : [];
+    }
+    function dayCsForHistory() {
+      var hist = osOrders.filter(function (o) { return o.cancelled; }).map(function (o) { return orderCardVO(o, osOrders.indexOf(o)); });
+      return hist.length ? [{ key: 'h', orders: hist }] : [];
+    }
+    vm.providerSwipeId = state.providerSwipeId;
+
+    // Coser 最近预约
+    var mine = state.orders.filter(function (o) { return o.coser; });
+    vm.recentBookings = mine.slice(0, 3).map(function (o, idx) {
+      var ss = state.sessions.filter(function (x) { return x.id === o.sessionId; })[0];
+      var st = statusOf(o);
+      return {
+        index: idx, id: o.id, sessionName: ss ? ss.name : '漫展场次', code: o.code, cn: o.cn,
+        serviceClass: o.service, serviceText: o.service === 'makeup' ? '化妆' : '拍摄',
+        statusClass: st.cls, statusText: st.text,
+        bookingDayText: o.day, sessionRange: ss ? rangeText(ss.startDate, ss.endDate) : '',
+        character: o.character, time: (ss && ss.days[o.day] && ss.days[o.day][o.slotIndex]) ? ss.days[o.day][o.slotIndex].start : '',
+        package: o.packageName, amountText: o.total, providerLabel: '摄影师', photographerCn: 'JING'
+      };
+    });
+
+    // Coser 我的订单
+    vm.myOrders = mine;
+    vm.activeMyOrders = mine.filter(function (o) { return !o.cancelled; }).map(function (o, idx) {
+      var ss = state.sessions.filter(function (x) { return x.id === o.sessionId; })[0];
+      var st = statusOf(o);
+      return {
+        index: idx, id: o.id, sessionName: ss && ss.name, code: o.code, cn: o.cn,
+        serviceClass: o.service, serviceText: '拍摄', statusClass: st.cls, statusText: st.text,
+        bookingDayText: o.day, character: o.character,
+        time: (ss && ss.days[o.day] && ss.days[o.day][o.slotIndex]) ? ss.days[o.day][o.slotIndex].start : '',
+        package: o.packageName + (o.countText ? ' · ' + o.countText : ''),
+        providerLabel: '摄影师', photographerCn: 'JING', amountText: o.total, cancelled: o.cancelled
+      };
+    });
+    vm.historyMyOrders = mine.filter(function (o) { return o.cancelled; }).map(function (o, idx) {
+      var ss = state.sessions.filter(function (x) { return x.id === o.sessionId; })[0];
+      var st = statusOf(o);
+      return {
+        index: idx, id: o.id, sessionName: ss && ss.name, code: o.code, cn: o.cn,
+        serviceClass: o.service, serviceText: '拍摄', statusClass: st.cls, statusText: st.text,
+        bookingDayText: o.day, character: o.character, time: '', package: o.packageName,
+        providerLabel: '摄影师', photographerCn: 'JING', amountText: o.total, cancelled: true
+      };
+    });
+    if (state.page === 'mySessionOrders') {
+      vm.activeMyGroups = vm.activeMyOrders.length ? [{ key: 'a', label: '', orders: vm.activeMyOrders }] : [];
+      vm.historyMyGroups = vm.historyMyOrders.length ? [{ key: 'h', label: '', orders: vm.historyMyOrders }] : [];
+    }
+    vm.swipeOrderId = state.swipeOrderId;
+    vm.myCn = state.myCn; vm.cnDraft = state.cnDraft;
+
+    // 预约
+    var bk = state.booking;
+    var bs = state.sessions[bk.sessionIndex] || null;
+    vm.bookingIsMakeup = state.role === 'mua';
+    vm.packageName = bk.packageName || '';
+    vm.countLabel = bk.countLabel || '';
+    vm.cnInput = bk.cn; vm.characterInput = bk.character;
+    vm.slotChoice = bk.slotText || '';
+    vm.consent = bk.consent;
+    vm.bookingNoticeLines = state.noticeText ? state.noticeText.split('\n') : [];
+    vm.bookingQuestionRows = state.questions.map(function (q, idx) {
+      return {
+        i: idx, text: q.text, required: q.required, image: q.image,
+        type: q.type, options: q.options || [], value: bk.answers[idx] || ''
+      };
+    });
+    var pkgSel = null;
+    if (bs) {
+      (state.plans[bs.plan] || []).forEach(function (p) { if (p.name === bk.packageName) pkgSel = p; });
+    }
+    var total = pkgSel ? pkgSel.price : 0;
+    if (pkgSel && pkgSel.counts.length && bk.countLabel) {
+      pkgSel.counts.forEach(function (c) { if (String(c.count) + ' 张' === bk.countLabel) total = c.price; });
+    }
+    vm.totalText = total;
+    vm.depositLabel = state.customDepositMode === 'fixed' ? '固定金额' : '按总价 ' + state.customDepositValue + '%';
+    vm.depositText = state.customDepositMode === 'fixed'
+      ? Number(state.customDepositValue || 0)
+      : Math.round(total * Number(state.customDepositValue || 0) / 100);
+
+    // 弹层
+    vm.sheetShow = state.sheetShow;
+    vm.sheetTitle = state.sheetTitle;
+    vm.sheetType = state.sheetType;
+    vm.sheetData = state.sheetData;
+    vm.planOptions = state.planNames.map(function (n, idx) {
+      return { i: idx, name: n, value: n };
+    });
+    vm.planEditing = state.planEditing; vm.planEditValue = state.planEditValue;
+    vm.planEditName = state.planEditName; vm.planInput = state.planInput;
+    vm.planTarget = state.planTarget; vm.planSelected = state.planSelected;
+    vm.planSwipeIndex = state.planSwipeIndex;
+    vm.planSessionIndex = state.planSessionIndex;
+    vm.availableSlots = state.availableSlots;
+    vm.countOptions = state.countOptions;
+    vm.customCountInput = state.customCountInput;
+    vm.countChoice = state.countChoice;
+    vm.optCountInput = state.optCountInput; vm.optPriceInput = state.optPriceInput;
+    vm.optEditCi = state.optEditCi; vm.pkgPriceInput = state.pkgPriceInput; vm.pkgNameInput = state.pkgNameInput;
+    vm.newQRequired = state.newQRequired; vm.questionInput = state.questionInput;
+    vm.newQType = state.newQType; vm.newQOptions = state.newQOptions; vm.newQOptionInput = state.newQOptionInput;
+    vm.questionImage = state.questionImage; vm.qEditIndex = state.qEditIndex;
+    vm.paidToggle = state.paidToggle; vm.balanceToggle = state.balanceToggle;
+    vm.cancelRefund = state.cancelRefund; vm.cancelAmountInput = state.cancelAmountInput;
+    vm.cancelIncomePreview = (function () {
+      var o = state.orders.filter(function (x) { return x.id === state.detailOrderId; })[0];
+      if (!o) return 0;
+      var received = (o.paid ? o.deposit : 0) + (o.balance ? o.total - o.deposit : 0);
+      return Math.max(0, received - (state.cancelRefund ? Number(state.cancelAmountInput || 0) : 0));
+    })();
+    vm.toastShow = state.toastShow; vm.toastText = state.toastText;
+    vm.codeInput = state.codeInput;
+
+    // 订单详情
+    var dOrder = state.orders.filter(function (o) { return o.id === state.detailOrderId; })[0];
+    if (dOrder) {
+      var ds = state.sessions.filter(function (x) { return x.id === dOrder.sessionId; })[0];
+      var dst = statusOf(dOrder);
+      vm.detailOrder = {
+        id: dOrder.id, code: dOrder.code, cn: dOrder.cn, character: dOrder.character,
+        statusClass: dst.cls, statusText: dst.text,
+        serviceClass: dOrder.service, serviceText: dOrder.service === 'makeup' ? '化妆' : '拍摄',
+        dayText: dOrder.day,
+        time: (ds && ds.days[dOrder.day] && ds.days[dOrder.day][dOrder.slotIndex]) ? (ds.days[dOrder.day][dOrder.slotIndex].start + '—' + ds.days[dOrder.day][dOrder.slotIndex].end) : '',
+        package: dOrder.packageName + (dOrder.countText ? ' · ' + dOrder.countText : ''),
+        countDetail: dOrder.countText, incomeText: orderIncome(dOrder), amountText: dOrder.total,
+        cancelled: dOrder.cancelled, cancelText: dOrder.cancelled ? '该订单已取消，未退还部分计入收入' : '',
+        answersList: dOrder.answers || [], providerLabel: '摄影师', photographerCn: 'JING'
+      };
+    } else {
+      vm.detailOrder = null;
+    }
+
+    // 合并状态
+    for (var k in state) if (Object.prototype.hasOwnProperty.call(state, k) && vm[k] === undefined) vm[k] = state[k];
+    return vm;
+  }
+
+  /* ============ 4. 渲染 ============ */
+  var appEl = document.getElementById('app');
+  var railEl = document.getElementById('railNav');
+
+  var RAIL = [
+    { page: 'identity', label: '身份选择' },
+    { page: 'home', label: '服务方首页' },
+    { page: 'sessionForm', label: '创建 / 编辑场次' },
+    { page: 'packages', label: '套餐 / 须知 / 问题' },
+    { page: 'schedule', label: '场次排期' },
+    { page: 'orders', label: '我的订单（服务方）' },
+    { page: 'sessionOrders', label: '场次订单与收入' },
+    { page: 'coserHome', label: 'Coser 预约首页' },
+    { page: 'photographerPreview', label: '档期预览' },
+    { page: 'booking', label: '填写预约' },
+    { page: 'result', label: '预约结果' },
+    { page: 'myOrders', label: '我的订单（Coser）' },
+    { page: 'profile', label: '我的' },
+    { page: 'myCn', label: '我的 CN' }
+  ];
+
+  function render() {
+    var vm = buildVm();
+    appEl.innerHTML = '';
+    renderList(tpl.content.childNodes, vm, appEl);
+
+    railEl.innerHTML = RAIL.map(function (it) {
+      return '<button class="nav-item ' + (state.page === it.page ? 'active' : '') + '" data-nav="' + it.page + '">' +
+        it.label + '</button>';
+    }).join('');
+
+    save();
+  }
+
+  document.addEventListener('click', function (e) {
+    var nav = e.target.closest('[data-nav]');
+    if (nav) {
+      handlers.go({ page: nav.getAttribute('data-nav') });
+    }
+  });
+
+  /* ============ 5. 事件 ============ */
+  function nowId(prefix) { return prefix + Date.now().toString(36); }
+  function getSession() { return state.sessions[state.activeSession] || state.sessions[0]; }
+  function findOrder(id) { return state.orders.filter(function (o) { return o.id === id; })[0]; }
+  function currentPlanItems() { return state.plans[state.activePlan] || []; }
+
+  var handlers = {
+    /* ---- 基础 ---- */
+    stop: function () { },
+    retryBoot: function () { state.bootError = ''; render(); },
+    backPage: function () {
+      var prev = state.stack.pop();
+      if (prev) { state.page = prev; } else { state.page = state.role === 'coser' ? 'coserHome' : 'home'; }
+      render();
+    },
+    go: function (d) {
+      var target = d.page;
+      if (target === state.page) return;
+      state.stack.push(state.page);
+      state.page = target;
+      if (target === 'packages') state.planTarget = 'packages';
+      if (target === 'sessionForm') { state.sessionEdit = -1; }
+      if (target === 'myOrders') state.historyOpen = false;
+      render();
+    },
+    goOrders: function () { handlers.go({ page: 'orders' }); },
+    goMyOrders: function () { handlers.go({ page: 'myOrders' }); },
+
+    openSheet: function (d) {
+      var type = d.type || '';
+      state.sheetShow = true;
+      state.sheetType = type;
+      if (type === 'switch') state.sheetTitle = '切换身份';
+      if (type === 'about') state.sheetTitle = '关于小程序';
+      if (type === 'slots') {
+        var bk = state.booking;
+        var s = state.sessions[bk.sessionIndex];
+        var list = [];
+        if (s && s.days[bk.day]) {
+          s.days[bk.day].forEach(function (sl, idx) {
+            var taken = state.orders.some(function (o) {
+              return o.sessionId === s.id && o.day === bk.day && o.slotIndex === idx && !o.cancelled;
+            });
+            if (!taken) list.push({ start: sl.start, end: sl.end, index: idx });
+          });
+        }
+        state.availableSlots = list;
+        state.sheetTitle = '选择时段';
+      }
+      if (type === 'question') {
+        state.sheetTitle = state.qEditIndex >= 0 ? '编辑问题' : '添加问题';
+        if (state.qEditIndex < 0) {
+          state.questionInput = ''; state.newQType = 'text'; state.newQOptions = []; state.newQRequired = false; state.questionImage = ''; state.newQOptionInput = '';
+        }
+      }
+      if (type === 'count') {
+        state.sheetTitle = state.role === 'mua' ? '妆面 / 需求' : '选择张数';
+        var s2 = state.sessions[state.booking.sessionIndex];
+        var pkg = null;
+        (state.plans[s2 ? s2.plan : ''] || []).forEach(function (p) { if (p.name === state.booking.packageName) pkg = p; });
+        state.countOptions = pkg ? pkg.counts.map(function (c) { return { label: String(c.count) + ' 张', priceText: c.price }; }) : [];
+      }
+      if (type === 'order') {
+        state.sheetTitle = '订单详情';
+        var o = findOrder(state.detailOrderId);
+        if (o) {
+          state.paidToggle = o.paid;
+          state.balanceToggle = o.balance;
+        }
+      }
+      if (type === 'cancelOrder') {
+        state.sheetTitle = '取消订单';
+        state.cancelRefund = true;
+        var o2 = findOrder(state.detailOrderId);
+        state.cancelAmountInput = o2 ? String(o2.deposit) : '';
+      }
+      if (type === 'packageType') state.sheetTitle = '添加套餐类型';
+      if (type === 'countOption') {
+        state.sheetTitle = '张数选项';
+        state.optCountInput = (d.count !== undefined ? String(d.count) : '');
+        state.optPriceInput = (d.price !== undefined ? String(d.price) : '');
+        state.optEditCi = d.ci !== undefined ? Number(d.ci) : -1;
+        state.sheetData = { pi: Number(d.pi || 0) };
+      }
+      if (type === 'packagePrice') {
+        state.sheetTitle = '编辑价格';
+        var pkgPrice = currentPlanItems()[Number(d.pi)];
+        state.pkgPriceInput = pkgPrice ? String(pkgPrice.price) : '';
+        state.sheetData = { pi: Number(d.pi || 0) };
+      }
+      if (type === 'timeSlot') {
+        state.sheetTitle = '时间段';
+        var ss = getSession();
+        var slot = ss ? ss.days[state.activeScheduleDate][Number(d.i)] : null;
+        state.sheetData = { i: Number(d.i || 0) };
+        state.slotStart = slot ? slot.start : '10:00';
+        state.slotEnd = slot ? slot.end : '10:30';
+        state.sheetType = 'timeSlot';
+      }
+      if (type === 'scheduleSession' || type === 'more') state.sheetTitle = type === 'more' ? '场次操作' : '切换场次';
+      if (type === 'copySchedule') state.sheetTitle = '复制已有排期';
+      if (type === 'copyDay') state.sheetTitle = '复制时间段';
+      if (type === 'plan') state.sheetTitle = '套餐方案';
+      if (type === 'choosepackage') state.sheetTitle = '选择套餐';
+      render();
+    },
+
+    closeSheet: function () { state.sheetShow = false; render(); },
+
+    /* ---- 身份 ---- */
+    setRoleFromData: function (d) {
+      state.role = d.role;
+      state.page = d.role === 'coser' ? 'coserHome' : 'home';
+      state.stack = [];
+      render();
+    },
+    switchRole: function (d) {
+      state.role = d.role;
+      state.page = d.role === 'coser' ? 'coserHome' : 'home';
+      state.sheetShow = false;
+      state.stack = [];
+      render();
+    },
+
+    /* ---- 首页 ---- */
+    openSessionForm: function () {
+      state.sessionEdit = -1;
+      state.formName = ''; state.formStart = ''; state.formEnd = ''; state.formPlace = ''; state.formNote = '';
+      state.formPlanName = state.activePlan; state.copyScheduleLabel = '';
+      handlers.go({ page: 'sessionForm' });
+    },
+    openSchedulePicker: function () {
+      state.sheetShow = true; state.sheetType = 'scheduleSession'; state.sheetTitle = '选择场次';
+      render();
+    },
+    chooseScheduleSession: function (d) {
+      state.activeSession = Number(d.i);
+      var s = getSession();
+      state.activeScheduleDate = s ? Object.keys(s.days)[0] : '';
+      state.sheetShow = false;
+      handlers.go({ page: 'schedule' });
+    },
+    openSchedule: function (d) {
+      state.activeSession = Number(d.i);
+      var s = getSession();
+      state.activeScheduleDate = s ? Object.keys(s.days)[0] : '';
+      handlers.go({ page: 'schedule' });
+    },
+    openSessionMore: function (d) {
+      state.activeSession = Number(d.i);
+      state.sheetShow = true; state.sheetType = 'more'; state.sheetTitle = '场次操作';
+      render();
+    },
+    copyCode: function (d) {
+      try { navigator.clipboard.writeText(d.code); } catch (e) { }
+      toast('开单码已复制');
+    },
+    toggleSessionHistory: function () { state.sessionHistoryOpen = !state.sessionHistoryOpen; render(); },
+    toggleHistory: function () { state.historyOpen = !state.historyOpen; render(); },
+
+    /* ---- 表单 ---- */
+    onInput: function (d) {
+      var field = d.field;
+      if (!field) return;
+      state[field] = d.value;
+      if (field === 'cnDraft') state.cnDraft = d.value;
+    },
+    onDatePick: function (d) {
+      var input = document.createElement('input');
+      input.type = 'date';
+      input.value = state[d.field] || '';
+      input.style.position = 'fixed';
+      input.style.left = '-9999px';
+      document.body.appendChild(input);
+      input.addEventListener('change', function () {
+        if (input.value) {
+          state[d.field] = input.value;
+          if (d.field === 'formStart' && !state.formEnd) state.formEnd = input.value;
+          render();
+        }
+        input.remove();
+      });
+      input.click();
+    },
+    openPlanSheet: function () {
+      state.sheetShow = true; state.sheetType = 'plan'; state.sheetTitle = '套餐方案';
+      state.planTarget = state.page === 'sessionForm' ? 'session' : 'packages';
+      state.planSelected = state.planTarget === 'session' ? state.formPlanName : state.activePlan;
+      render();
+    },
+    openCopyScheduleSheet: function () {
+      state.sheetShow = true; state.sheetType = 'copySchedule'; state.sheetTitle = '复制已有排期';
+      render();
+    },
+    pickCopySchedule: function (d) {
+      var s = state.sessions[Number(d.i)];
+      if (!s) return;
+      state.copyScheduleLabel = '已选：' + s.name;
+      state.copyScheduleIndex = Number(d.i);
+      state.sheetShow = false;
+      render();
+    },
+    clearCopySchedule: function () { state.copyScheduleLabel = ''; state.copyScheduleIndex = -1; state.sheetShow = false; render(); },
+
+    saveSession: function () {
+      var name = (state.formName || '').trim();
+      if (!name) return toast('请填写漫展名称');
+      if (!state.formStart) return toast('请选择开始日期');
+      var start = state.formStart;
+      var end = state.formEnd || start;
+      if (end < start) return toast('结束日期不能早于开始日期');
+      var days = {};
+      var cur = new Date(start + 'T00:00:00');
+      var stop = new Date(end + 'T00:00:00');
+      while (cur <= stop) {
+        var key = cur.getFullYear() + '-' + pad(cur.getMonth() + 1) + '-' + pad(cur.getDate());
+        days[key] = [{ start: '10:00', end: '10:30' }];
+        cur = new Date(cur.getTime() + 864e5);
+      }
+      if (state.copyScheduleIndex >= 0) {
+        var src = state.sessions[state.copyScheduleIndex];
+        var srcDays = Object.keys(src.days);
+        Object.keys(days).forEach(function (k, idx) {
+          var from = src.days[srcDays[idx] || srcDays[0]];
+          if (from) days[k] = from.map(function (x) { return { start: x.start, end: x.end }; });
+        });
+      }
+      var code = '';
+      var chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+      for (var i = 0; i < 6; i++) code += chars.charAt(Math.floor(Math.random() * chars.length));
+      state.sessions.push({
+        id: nowId('s'), name: name, startDate: start, endDate: end,
+        place: state.formPlace || '待定', plan: state.formPlanName, code: code, note: state.formNote, days: days
+      });
+      state.activeSession = state.sessions.length - 1;
+      state.activeScheduleDate = Object.keys(days)[0];
+      state.page = 'schedule';
+      render();
+      toast('场次已创建，开单码 ' + code);
+    },
+
+    /* ---- 排期 ---- */
+    setActiveDate: function (d) {
+      state.activeScheduleDate = d.date;
+      if (state.page === 'photographerPreview' || state.page === 'booking') {
+        state.booking.day = d.date;
+        state.booking.slotIndex = -1;
+      }
+      render();
+    },
+    editTimeSlot: function (d) {
+      state.sheetShow = true; state.sheetType = 'timeSlot'; state.sheetTitle = '时间段';
+      var s = getSession();
+      var slot = s.days[state.activeScheduleDate][Number(d.i)];
+      state.sheetData = { i: Number(d.i) };
+      state.slotStart = slot.start; state.slotEnd = slot.end;
+      render();
+    },
+    addTimeSlot: function () {
+      var s = getSession();
+      s.days[state.activeScheduleDate].push({ start: '12:00', end: '12:30' });
+      render();
+    },
+    onSlotCellInput: function (d) {
+      var s = getSession();
+      if (!s) return;
+      var key = s.id + '|' + state.activeScheduleDate + '|' + d.i;
+      state.slotDraft = state.slotDraft || {};
+      var draft = state.slotDraft[key] || {};
+      draft[d.field] = d.value;
+      state.slotDraft[key] = draft;
+    },
+    saveScheduleTable: function () {
+      var s = getSession();
+      if (!s) return toast('没有可保存的场次');
+      var slots = s.days[state.activeScheduleDate] || [];
+      var changed = 0;
+      slots.forEach(function (slot, idx) {
+        var key = s.id + '|' + state.activeScheduleDate + '|' + idx;
+        var draft = (state.slotDraft || {})[key];
+        if (!draft) return;
+        var order = state.orders.filter(function (o) {
+          return o.sessionId === s.id && o.day === state.activeScheduleDate && o.slotIndex === idx && !o.cancelled;
+        })[0];
+        var deposit = Number(draft.deposit || 0);
+        var balance = Number(draft.balance || 0);
+        var hasInfo = (draft.cn || '').trim() || (draft.character || '').trim() || (draft.countNote || '').trim() || deposit || balance;
+        if (!order && hasInfo) {
+          order = {
+            id: nowId('o'), sessionId: s.id, day: state.activeScheduleDate, slotIndex: idx,
+            code: s.code, cn: draft.cn || '未填写', character: draft.character || '', countText: draft.countNote || '',
+            packageName: '', total: deposit + balance, deposit: deposit, paid: deposit > 0,
+            balance: balance > 0 && deposit + balance > 0, refund: 0, cancelled: false,
+            service: state.role === 'mua' ? 'makeup' : 'photo', answers: []
+          };
+          state.orders.push(order);
+          changed += 1;
+        } else if (order) {
+          order.cn = draft.cn !== undefined ? draft.cn : order.cn;
+          order.character = draft.character !== undefined ? draft.character : order.character;
+          order.countText = draft.countNote !== undefined ? draft.countNote : order.countText;
+          if (draft.deposit !== undefined) { order.deposit = deposit; order.paid = deposit > 0; }
+          if (draft.balance !== undefined) { order.balance = balance > 0; }
+          order.total = Math.max(order.total, (order.deposit || 0) + balance);
+          changed += 1;
+        }
+      });
+      state.slotDraft = {};
+      render();
+      toast(changed ? '已保存并同步 ' + changed + ' 条订单' : '没有需要保存的修改');
+    },
+    adjustSessionPlan: function () {
+      state.sheetShow = true; state.sheetType = 'plan'; state.sheetTitle = '套餐方案';
+      state.planTarget = 'session';
+      state.planSelected = getSession().plan;
+      render();
+    },
+    openCopyDaySheet: function () {
+      state.sheetShow = true; state.sheetType = 'copyDay'; state.sheetTitle = '复制时间段';
+      render();
+    },
+    pickCopyDay: function (d) {
+      var s = getSession();
+      var src = s.days[d.date] || [];
+      s.days[state.activeScheduleDate] = src.map(function (x) { return { start: x.start, end: x.end }; });
+      state.sheetShow = false;
+      render();
+      toast('已复制时间段');
+    },
+    exportSchedule: function () { toast('原型暂不导出图片'); },
+    saveTimeSlot: function () {
+      var s = getSession();
+      var idx = state.sheetData.i;
+      if (!s.days[state.activeScheduleDate][idx]) return;
+      s.days[state.activeScheduleDate][idx].start = state.slotStart;
+      s.days[state.activeScheduleDate][idx].end = state.slotEnd;
+      state.sheetShow = false;
+      render();
+    },
+    deleteTimeSlot: function () {
+      var s = getSession();
+      s.days[state.activeScheduleDate].splice(state.sheetData.i, 1);
+      state.sheetShow = false;
+      render();
+    },
+    clearSlotInfo: function () {
+      var s = getSession();
+      state.orders = state.orders.filter(function (o) {
+        return !(o.sessionId === s.id && o.day === state.activeScheduleDate && o.slotIndex === state.sheetData.i);
+      });
+      state.sheetShow = false;
+      render();
+    },
+
+    /* ---- 套餐 ---- */
+    addPackageType: function () {
+      state.sheetShow = true; state.sheetType = 'packageType'; state.sheetTitle = '添加套餐类型';
+      state.pkgNameInput = ''; state.pkgPriceInput = '';
+      render();
+    },
+    confirmPackageType: function () {
+      var name = (state.pkgNameInput || '').trim();
+      if (!name) return toast('请填写套餐名称');
+      var items = currentPlanItems();
+      items.push({ id: nowId('p'), name: name, price: Number(state.pkgPriceInput) || 0, counts: [] });
+      state.sheetShow = false;
+      render();
+    },
+    removePackageType: function (d) {
+      var items = currentPlanItems();
+      items.splice(Number(d.i), 1);
+      render();
+    },
+    editPackageName: function (d) { state.pkgNameEditPi = Number(d.i); state.pkgNameEditValue = currentPlanItems()[Number(d.i)].name; render(); },
+    cancelPackageName: function () { state.pkgNameEditPi = -1; render(); },
+    confirmPackageName: function () {
+      var items = currentPlanItems();
+      if (items[state.pkgNameEditPi]) items[state.pkgNameEditPi].name = state.pkgNameEditValue;
+      state.pkgNameEditPi = -1;
+      render();
+    },
+    editPackagePrice: function (d) {
+      state.sheetShow = true; state.sheetType = 'packagePrice'; state.sheetTitle = '编辑价格';
+      state.pkgPriceInput = String(currentPlanItems()[Number(d.pi)].price);
+      state.sheetData = { pi: Number(d.pi) };
+      render();
+    },
+    savePackagePrice: function () {
+      currentPlanItems()[state.sheetData.pi].price = Number(state.pkgPriceInput) || 0;
+      state.sheetShow = false;
+      render();
+    },
+    addCountOption: function (d) {
+      state.sheetShow = true; state.sheetType = 'countOption'; state.sheetTitle = '添加张数选项';
+      state.sheetData = { pi: Number(d.i) };
+      state.optEditCi = -1; state.optCountInput = ''; state.optPriceInput = '';
+      render();
+    },
+    editCountOption: function (d) {
+      var pkg = currentPlanItems()[Number(d.pi)];
+      var c = pkg.counts[Number(d.ci)];
+      state.sheetShow = true; state.sheetType = 'countOption'; state.sheetTitle = '编辑张数选项';
+      state.sheetData = { pi: Number(d.pi) };
+      state.optEditCi = Number(d.ci);
+      state.optCountInput = String(c.count); state.optPriceInput = String(c.price);
+      render();
+    },
+    saveCountOption: function () {
+      var pkg = currentPlanItems()[state.sheetData.pi];
+      var payload = { count: state.optCountInput, price: Number(state.optPriceInput) || 0 };
+      if (state.optEditCi >= 0) {
+        pkg.counts[state.optEditCi].count = payload.count;
+        pkg.counts[state.optEditCi].price = payload.price;
+      } else {
+        pkg.counts.push({ id: nowId('c'), count: payload.count, price: payload.price });
+      }
+      state.sheetShow = false;
+      render();
+    },
+    deleteCountOption: function () {
+      var pkg = currentPlanItems()[state.sheetData.pi];
+      pkg.counts.splice(state.optEditCi, 1);
+      state.sheetShow = false;
+      render();
+    },
+    clearNoticeText: function () { state.noticeText = ''; render(); },
+    uploadNoticeImage: function () {
+      var input = document.createElement('input');
+      input.type = 'file'; input.accept = 'image/*';
+      input.addEventListener('change', function () {
+        var file = input.files[0];
+        if (!file) return;
+        var reader = new FileReader();
+        reader.onload = function () {
+          if (state.noticeImages.length >= 6) return toast('最多 6 张');
+          state.noticeImages.push(reader.result);
+          render();
+        };
+        reader.readAsDataURL(file);
+      });
+      input.click();
+    },
+    previewNoticeImage: function () { },
+    removeNoticeImage: function (d) { state.noticeImages.splice(Number(d.i), 1); render(); },
+    moveQuestion: function (d) {
+      var i = Number(d.i), dir = Number(d.dir);
+      var q = state.questions.splice(i, 1)[0];
+      state.questions.splice(i + dir, 0, q);
+      render();
+    },
+    editQuestion: function (d) {
+      var q = state.questions[Number(d.i)];
+      state.qEditIndex = Number(d.i);
+      state.questionInput = q.text; state.newQType = q.type; state.newQOptions = q.options.slice();
+      state.newQRequired = q.required; state.questionImage = q.image || '';
+      state.sheetShow = true; state.sheetType = 'question'; state.sheetTitle = '编辑问题';
+      render();
+    },
+    removeQuestion: function (d) { state.questions.splice(Number(d.i), 1); render(); },
+    setDepositMode: function (d) { state.customDepositMode = d.mode; render(); },
+    setNewQRequired: function (d) { state.newQRequired = d.required === 'true'; render(); },
+    setNewQType: function (d) { state.newQType = d.t; render(); },
+    removeQOption: function (d) { state.newQOptions.splice(Number(d.i), 1); render(); },
+    addQOption: function () {
+      var v = (state.newQOptionInput || '').trim();
+      if (!v) return;
+      if (state.newQOptions.indexOf(v) < 0) state.newQOptions.push(v);
+      state.newQOptionInput = '';
+      render();
+    },
+    uploadQuestionImage: function () {
+      var input = document.createElement('input');
+      input.type = 'file'; input.accept = 'image/*';
+      input.addEventListener('change', function () {
+        var file = input.files[0];
+        if (!file) return;
+        var reader = new FileReader();
+        reader.onload = function () { state.questionImage = reader.result; render(); };
+        reader.readAsDataURL(file);
+      });
+      input.click();
+    },
+    confirmQuestion: function () {
+      var text = (state.questionInput || '').trim();
+      if (!text) return toast('请填写问题内容');
+      if (state.newQType === 'choice' && state.newQOptions.length < 2) return toast('选择题至少 2 个选项');
+      var q = { id: nowId('q'), text: text, type: state.newQType, options: state.newQOptions.slice(), required: state.newQRequired, image: state.questionImage };
+      if (state.qEditIndex >= 0) state.questions[state.qEditIndex] = q;
+      else state.questions.push(q);
+      state.qEditIndex = -1;
+      state.sheetShow = false;
+      render();
+    },
+
+    /* ---- 订单（服务方） ---- */
+    openSessionOrders: function (d) {
+      state.orderSessionIndex = Number(d.i);
+      state.currentOrderDay = '';
+      handlers.go({ page: 'sessionOrders' });
+    },
+    setOrderDay: function (d) {
+      var s = state.sessions[state.orderSessionIndex];
+      var keys = Object.keys(s.days);
+      state.currentOrderDay = keys[Number(d.i)];
+      render();
+    },
+    openProviderOrderFromCard: function (d) {
+      state.detailOrderId = d.id;
+      state.sheetShow = true; state.sheetType = 'order'; state.sheetTitle = '订单详情';
+      var o = findOrder(d.id);
+      state.paidToggle = o.paid; state.balanceToggle = o.balance;
+      render();
+    },
+    togglePaid: function () { state.paidToggle = !state.paidToggle; render(); },
+    toggleBalance: function () { state.balanceToggle = !state.balanceToggle; render(); },
+    saveOrderDetails: function () {
+      var o = findOrder(state.detailOrderId);
+      if (o) { o.paid = state.paidToggle; o.balance = state.balanceToggle; }
+      state.sheetShow = false;
+      render();
+      toast('订单状态已保存');
+    },
+    openCancelOrder: function () {
+      state.sheetShow = true; state.sheetType = 'cancelOrder'; state.sheetTitle = '取消订单';
+      var o = findOrder(state.detailOrderId);
+      state.cancelRefund = true;
+      state.cancelAmountInput = o ? String(o.deposit) : '';
+      render();
+    },
+    setCancelRefund: function (d) { state.cancelRefund = d.v === 'yes'; render(); },
+    confirmCancelOrder: function () {
+      var o = findOrder(state.detailOrderId);
+      if (!o) return;
+      o.cancelled = true;
+      o.refund = state.cancelRefund ? Number(state.cancelAmountInput || 0) : 0;
+      state.sheetShow = false;
+      render();
+      toast('订单已取消');
+    },
+    deleteProviderOrder: function (d) {
+      state.orders = state.orders.filter(function (o) { return o.id !== d.id; });
+      render();
+      toast('订单已删除');
+    },
+    deleteCancelledOrder: function (d) {
+      state.orders = state.orders.filter(function (o) { return o.id !== d.id; });
+      render();
+      toast('订单已删除');
+    },
+    onProviderSwipeStart: function () { },
+    onProviderSwipeMove: function () { },
+    onProviderSwipeEnd: function () { },
+    onOrderSwipeStart: function () { },
+    onOrderSwipeMove: function () { },
+    onOrderSwipeEnd: function () { },
+    openOrder: function (d) {
+      state.detailOrderId = d.id;
+      state.sheetShow = true; state.sheetType = 'order'; state.sheetTitle = '订单详情';
+      var o = findOrder(d.id);
+      state.paidToggle = o.paid; state.balanceToggle = o.balance;
+      render();
+    },
+    openOrderFromCard: function (d) { handlers.openOrder(d); },
+
+    /* ---- Coser ---- */
+    findCode: function () {
+      var code = (state.codeInput || '').trim().toUpperCase();
+      var idx = -1;
+      state.sessions.forEach(function (s, i) { if (s.code === code) idx = i; });
+      if (idx < 0) return toast('没有找到这个开单码');
+      state.booking.sessionIndex = idx;
+      var s = state.sessions[idx];
+      state.booking.day = Object.keys(s.days)[0];
+      state.booking.slotIndex = -1;
+      state.booking.packageName = '';
+      state.booking.countLabel = '';
+      state.booking.answers = [];
+      state.booking.consent = false;
+      handlers.go({ page: 'photographerPreview' });
+    },
+    openMyCnPage: function () { state.cnDraft = state.myCn; handlers.go({ page: 'myCn' }); },
+    saveMyCnNow: function () { state.myCn = state.cnDraft; render(); toast('已保存'); },
+    chooseBookingSlot: function (d) {
+      var s = state.sessions[state.booking.sessionIndex];
+      var idx = s.days[state.booking.day].findIndex(function (x) { return x.start === d.start && x.end === d.end; });
+      state.booking.slotIndex = idx;
+      state.booking.slotText = d.start + '—' + d.end;
+      handlers.go({ page: 'booking' });
+    },
+    chooseSlotSheet: function (d) {
+      state.booking.slotIndex = Number(d.index);
+      state.booking.slotText = d.start + '—' + d.end;
+      state.sheetShow = false;
+      render();
+    },
+    choosePackage: function (d) {
+      state.booking.packageName = d.value;
+      state.booking.countLabel = '';
+      state.sheetShow = false;
+      render();
+    },
+    chooseCount: function (d) {
+      state.booking.countLabel = d.label;
+      state.sheetShow = false;
+      render();
+    },
+    confirmCustomCount: function () {
+      state.booking.countLabel = (state.customCountInput || '').trim();
+      state.sheetShow = false;
+      render();
+    },
+    chooseQOption: function (d) {
+      state.booking.answers[Number(d.i)] = d.opt;
+      render();
+    },
+    onQuestionInput: function (d) {
+      state.booking.answers[Number(d.i)] = d.value;
+    },
+    toggleConsent: function () { state.booking.consent = !state.booking.consent; render(); },
+    submitBooking: function () {
+      var bk = state.booking;
+      var s = state.sessions[bk.sessionIndex];
+      if (!s) return toast('场次不存在');
+      if (bk.slotIndex < 0) return toast('请选择时段');
+      if (!bk.packageName) return toast('请先选择套餐类型');
+      var pkg = null;
+      (state.plans[s.plan] || []).forEach(function (p) { if (p.name === bk.packageName) pkg = p; });
+      if (pkg && pkg.counts.length && !bk.countLabel) return toast('请选择张数');
+      for (var i = 0; i < state.questions.length; i++) {
+        if (state.questions[i].required && !(bk.answers[i] || '').trim()) return toast('请填写必填问题：' + state.questions[i].text);
+      }
+      if (!bk.consent) return toast('请先同意预约须知');
+      var total = pkg ? pkg.price : 0;
+      if (pkg && pkg.counts.length && bk.countLabel) {
+        pkg.counts.forEach(function (c) { if (String(c.count) + ' 张' === bk.countLabel) total = c.price; });
+      }
+      var deposit = state.customDepositMode === 'fixed'
+        ? Math.min(Number(state.customDepositValue || 0), total)
+        : Math.round(total * Number(state.customDepositValue || 0) / 100);
+      var slot = s.days[bk.day][bk.slotIndex];
+      state.orders.unshift({
+        id: nowId('o'), sessionId: s.id, day: bk.day, slotIndex: bk.slotIndex, code: s.code,
+        cn: bk.cn || state.myCn || 'Coser', character: bk.character || '', countText: bk.countLabel,
+        packageName: bk.packageName, total: total, deposit: deposit, paid: false, balance: false,
+        refund: 0, cancelled: false, service: state.role === 'mua' ? 'makeup' : 'photo',
+        coser: true, answers: state.questions.map(function (q, i) { return { q: q.text, a: bk.answers[i] || '' }; }),
+        timeText: slot.start + '—' + slot.end
+      });
+      state.page = 'result';
+      render();
+    },
+
+    /* ---- 弹层：场次操作 / 方案 ---- */
+    editFromSheet: function () {
+      var s = getSession();
+      state.sessionEdit = state.activeSession;
+      state.formName = s.name; state.formStart = s.startDate; state.formEnd = s.endDate;
+      state.formPlace = s.place; state.formNote = s.note || ''; state.formPlanName = s.plan;
+      state.sheetShow = false;
+      handlers.go({ page: 'sessionForm' });
+    },
+    viewScheduleFromSheet: function () { state.sheetShow = false; handlers.go({ page: 'schedule' }); },
+    deleteSessionFromSheet: function () { state.sheetShow = false; toast('原型未实现删除场次'); },
+    choosePlan: function (d) {
+      if (state.planTarget === 'session') {
+        state.formPlanName = d.value;
+      } else {
+        state.activePlan = d.value;
+      }
+      state.sheetShow = false;
+      render();
+      toast('已切换到 ' + d.value);
+    },
+    addPlan: function () {
+      var name = (state.planInput || '').trim();
+      if (!name) return toast('请填写方案名称');
+      if (state.planNames.indexOf(name) >= 0) return toast('方案已存在');
+      state.planNames.push(name);
+      state.plans[name] = [];
+      if (state.planTarget === 'session') state.formPlanName = name;
+      else state.activePlan = name;
+      state.planInput = '';
+      state.sheetShow = false;
+      render();
+    },
+    startPlanEdit: function (d) { state.planEditing = true; state.planEditValue = d.value; state.planEditName = d.name; render(); },
+    cancelPlanEdit: function () { state.planEditing = false; render(); },
+    confirmPlanEdit: function () {
+      var old = state.planEditValue;
+      var name = (state.planEditName || '').trim();
+      if (!name) return toast('名称不能为空');
+      if (name !== old && state.planNames.indexOf(name) >= 0) return toast('名称已存在');
+      state.plans[name] = state.plans[old];
+      delete state.plans[old];
+      state.planNames[state.planNames.indexOf(old)] = name;
+      if (state.activePlan === old) state.activePlan = name;
+      if (state.formPlanName === old) state.formPlanName = name;
+      state.planEditing = false;
+      render();
+    },
+    removePlan: function (d) {
+      if (state.planNames.length <= 1) return toast('至少保留一个方案');
+      state.planNames = state.planNames.filter(function (n) { return n !== d.value; });
+      delete state.plans[d.value];
+      if (state.activePlan === d.value) state.activePlan = state.planNames[0];
+      state.planSwipeIndex = -1;
+      render();
+    },
+    onPlanTouchStart: function () { },
+    onPlanTouchMove: function () { },
+    onPlanTouchEnd: function () { }
+  };
+
+  /* ============ 6. 启动 ============ */
+  // 让 WXML 里的 go 也能被左侧导航复用
+  window.__go = handlers.go;
+
+  var bootPage = location.hash.replace('#', '');
+  if (RAIL.some(function (r) { return r.page === bootPage; })) {
+    state.page = bootPage;
+    if (!state.role) state.role = bootPage === 'coserHome' ? 'coser' : 'photo';
+    if (bootPage === 'schedule' && !state.activeScheduleDate) {
+      var bs0 = state.sessions[state.activeSession];
+      state.activeScheduleDate = bs0 ? Object.keys(bs0.days)[0] : '';
+    }
+  }
+
+  render();
+
+  // 订单卡片左滑删除（鼠标 / 触摸通用）
+  (function () {
+    var drag = null;
+    appEl.addEventListener('pointerdown', function (e) {
+      var card = e.target.closest('.swipe-content');
+      if (!card) return;
+      drag = { x: e.clientX, id: card.getAttribute('data-id'), page: state.page };
+    });
+    appEl.addEventListener('pointerup', function (e) {
+      if (!drag) return;
+      var dx = e.clientX - drag.x;
+      if (dx < -36) {
+        if (['sessionOrders'].indexOf(state.page) >= 0) state.providerSwipeId = drag.id;
+        else state.swipeOrderId = drag.id;
+        render();
+      } else if (dx > 36) {
+        state.providerSwipeId = '';
+        state.swipeOrderId = '';
+        render();
+      }
+      drag = null;
+    });
+  })();
+
+  // 全局重试启动
+  window.addEventListener('hashchange', function () {
+    var target = location.hash.replace('#', '');
+    if (RAIL.some(function (r) { return r.page === target; })) {
+      if (['schedule', 'orders', 'sessionOrders'].indexOf(target) >= 0 && !state.role) state.role = 'photo';
+      state.page = target;
+      render();
+    }
+  });
+})();
