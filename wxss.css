@@ -150,9 +150,9 @@ textarea.input { min-height: 72.8px; width: 100%; }
 .price strong { color: var(--ink); font-size: 23.92px; }
 
 .income-summary { background: #fff; border: 0.52px solid var(--line); border-radius: 18.72px; padding: 18.72px; margin: 10.4px 0 18.72px; display: flex; align-items: center; justify-content: space-between; }
-.income-summary .col { display: flex; flex-direction: column; gap: 5.2px; }
+.income-summary .col { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 5.2px; }
 .income-summary strong { font-size: 26px; font-weight: 650; letter-spacing: -0.52px; color: #111; }
-.income-mark { font-size: 12.48px; color: #378e52; background: var(--greenbg); border-radius: 519.48px; padding: 7.28px 11.44px; }
+.income-mark { flex: none; white-space: nowrap; font-size: 12.48px; color: #378e52; background: var(--greenbg); border-radius: 519.48px; padding: 7.28px 11.44px; }
 .income-value { color: #222; font-size: 15.6px; font-weight: 600; }
 
 /* 返回按钮：宽度只包住内容，只有胶囊本身可点；加按下反馈 */
@@ -378,5 +378,10 @@ textarea.input { min-height: 72.8px; width: 100%; }
 .sch-input { display: block; height: 37.44px; min-height: 37.44px; line-height: 37.44px; min-width: 0; box-sizing: border-box; padding: 0 7.28px; margin: 0 5.2px; border: 0.52px solid var(--line); border-radius: 7.28px; background: #f7f8f9; font-size: 12.48px; color: #222; text-align: center; white-space: nowrap; overflow: hidden; }
 .sch-ph { color: #b0b0b6; font-size: 11.44px; }
 .sch-time { color: #239342; font-size: 11.44px; font-weight: 600; }
+
+/* 长名字 / 长地点不撑破卡片：允许换行，避免把右侧标签挤出屏幕 */
+.row > .name { min-width: 0; overflow-wrap: anywhere; }
+.order-session-name { overflow-wrap: anywhere; }
+.svc-line { word-break: break-word; }
 
 /* 页面级样式沿用全局 app.wxss（原型风格），此处仅补充页面专属微调。 */

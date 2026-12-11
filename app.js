@@ -179,7 +179,16 @@
   }
 
   /* ============ 2. 数据 ============ */
-  var KEY = 'mpd_web_v1';
+  /* 缓存按角色分区：任何一个角色的缓存里都不含另一端的业务数据。
+     旧版单键快照仅用于一次性迁移。 */
+  var KEY_LEGACY = 'mpd_web_v1';
+  var STORE = {
+    photo: 'mpd_v2:photo',
+    makeup: 'mpd_v2:makeup',
+    coser: 'mpd_v2:coser',
+    ui: 'mpd_v2:ui'
+  };
+  var KEY = STORE.photo;
 
   function seed() {
     var today = new Date();
@@ -211,7 +220,7 @@
       role: '',
       myCn: '',
       cnDraft: '',
-      navTopPx: 0,
+      navTopPx: 56,
       viewportScrollTop: 0,
       tabActive: 'home',
       sessionHistoryOpen: false,
@@ -337,15 +346,82 @@
     };
   }
 
+  /* —— 按角色拆分缓存 ——
+     摄影师 / 化妆师各存自己的场次、订单与配置；Coser 只存自己的 CN。
+     这样即便直接读 localStorage，也拿不到另一端的经营数据。 */
+  function splitState() {
+    function pack(kind) {
+      var ses = state.sessions.filter(function (x) { return (x.owner || 'photo') === kind; });
+      var ids = {};
+      ses.forEach(function (x) { ids[x.id] = 1; });
+      return {
+        doc: state.doc[kind],
+        sessions: ses,
+        orders: state.orders.filter(function (o) { return ids[o.sessionId]; })
+      };
+    }
+    return {
+      photo: pack('photo'),
+      makeup: pack('makeup'),
+      coser: { myCn: state.myCn },
+      ui: {
+        role: state.role, page: state.page, stack: state.stack,
+        activeSession: state.activeSession, orderSessionIndex: state.orderSessionIndex,
+        activeScheduleDate: state.activeScheduleDate, currentOrderDay: state.currentOrderDay,
+        booking: state.booking, detailOrderId: state.detailOrderId,
+        sessionHistoryOpen: state.sessionHistoryOpen, historyOpen: state.historyOpen
+      }
+    };
+  }
+
+  function mergeFromStore() {
+    var fresh = seed();
+    function read(k) {
+      try { return JSON.parse(localStorage.getItem(STORE[k]) || 'null'); } catch (e) { return null; }
+    }
+    var p = read('photo'), m = read('makeup'), c = read('coser'), u = read('ui');
+    if (!p || !m || !p.doc || !m.doc) return null;
+    fresh.doc.photo = p.doc;
+    fresh.doc.makeup = m.doc;
+    fresh.sessions = (p.sessions || []).concat(m.sessions || []);
+    fresh.orders = (p.orders || []).concat(m.orders || []);
+    fresh.myCn = c && c.myCn ? c.myCn : '';
+    if (u) {
+      if (['photo', 'mua', 'coser', ''].indexOf(u.role) >= 0) fresh.role = u.role;
+      if (u.page) fresh.page = u.page;
+      if (Array.isArray(u.stack)) fresh.stack = u.stack;
+      if (typeof u.activeSession === 'number') fresh.activeSession = u.activeSession;
+      if (typeof u.orderSessionIndex === 'number') fresh.orderSessionIndex = u.orderSessionIndex;
+      if (typeof u.activeScheduleDate === 'string') fresh.activeScheduleDate = u.activeScheduleDate;
+      if (typeof u.currentOrderDay === 'string') fresh.currentOrderDay = u.currentOrderDay;
+      if (u.booking && typeof u.booking === 'object') fresh.booking = u.booking;
+      if (typeof u.detailOrderId === 'string') fresh.detailOrderId = u.detailOrderId;
+      fresh.sessionHistoryOpen = !!u.sessionHistoryOpen;
+      fresh.historyOpen = !!u.historyOpen;
+    }
+    return fresh;
+  }
+
   var state;
   try {
-    var saved = localStorage.getItem(KEY);
-    state = saved ? JSON.parse(saved) : seed();
-    if (!state || !state.sessions || state.v !== 2) state = seed();
+    state = mergeFromStore();
+    if (!state) {
+      // 迁移旧版单键快照；没有则用演示数据
+      var legacy = localStorage.getItem(KEY_LEGACY);
+      state = legacy ? JSON.parse(legacy) : seed();
+      if (!state || !state.sessions || state.v !== 2) state = seed();
+    }
   } catch (e) { state = seed(); }
 
   function save() {
-    try { localStorage.setItem(KEY, JSON.stringify(state)); } catch (e) { /* ignore */ }
+    try {
+      var parts = splitState();
+      localStorage.setItem(STORE.photo, JSON.stringify(parts.photo));
+      localStorage.setItem(STORE.makeup, JSON.stringify(parts.makeup));
+      localStorage.setItem(STORE.coser, JSON.stringify(parts.coser));
+      localStorage.setItem(STORE.ui, JSON.stringify(parts.ui));
+      localStorage.removeItem(KEY_LEGACY);
+    } catch (e) { /* ignore */ }
   }
 
   function toast(text) {
@@ -388,6 +464,10 @@
     return { text: '待确认定金', cls: 'pending' };
   }
 
+  /* 顶部安全区：iPhone 灵动岛底部约 40px（见 shell.css .island），
+     内容需从 56px 起排，避免标题/头像被灵动岛压住 */
+  var SAFE_TOP = 56;
+
   function buildVm() {
     var vm = {};
     var i, j, s, d;
@@ -404,7 +484,7 @@
     vm.page = state.page;
     vm.loading = state.loading;
     vm.bootError = state.bootError;
-    vm.navTopPx = 0;
+    vm.navTopPx = SAFE_TOP;
     vm.viewportScrollTop = 0;
     vm.showTabbar = ['home', 'orders', 'profile', 'coserHome', 'myOrders'].indexOf(state.page) >= 0;
     vm.showBack = ['sessionForm', 'schedule', 'packages', 'orders', 'sessionOrders', 'photographerPreview', 'booking', 'mySessionOrders', 'myCn'].indexOf(state.page) >= 0;
@@ -819,6 +899,7 @@
     go: function (d) {
       var target = d.page;
       if (target === state.page) return;
+      state.sheetShow = false;
       state.stack.push(state.page);
       state.page = target;
       if (target === 'packages') state.planTarget = 'packages';

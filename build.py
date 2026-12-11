@@ -40,6 +40,79 @@ def convert_wxml(text):
     return text
 
 
+def web_overrides(text):
+    """网页原型专用修正：Coser 端订单页不展示任何金额/收入字段。
+
+    小程序源码里 Coser 订单卡片与详情带了「订单金额」，属于服务方视角的字段，
+    Coser 只需要看档期、套餐与状态。这里在生成阶段去掉，保持源码不动。
+    """
+    # 1) Coser 首页「最近预约」卡片：去掉金额
+    text = text.replace(
+        "{{item.package || '套餐'}}　·　¥{{item.amountText}}",
+        "{{item.package || '套餐'}}")
+
+    # 2) 我的订单（进行中 / 历史）卡片：金额行连同其上分隔线一起去掉
+    row_item = ('<view class="row small"><text>订单金额</text>'
+                '<text class="income-value">¥{{item.amountText}}</text></view>')
+    text = re.sub(r'<view class="line"></view>\s*' + re.escape(row_item), '', text)
+    text = text.replace(row_item, '')
+
+    # 3) 我的订单（分组视图）：同样连分隔线一起去掉
+    row_order = ('<view class="row small"><text>订单金额</text>'
+                 '<text class="income-value">¥{{order.amountText}}</text></view>')
+    text = re.sub(r'<view class="line"></view>\s*' + re.escape(row_order), '', text)
+    text = text.replace(row_order, '')
+
+    # 4) 订单详情：Coser 视角保留「套餐」，只去掉金额部分
+    old_detail = ('<view class="small">套餐：{{detailOrder.package}}　·　'
+                  '{{role === \'photo\' ? \'本单收入\' : \'订单金额\'}} '
+                  '¥{{role === \'photo\' ? detailOrder.incomeText : detailOrder.amountText}}</view>')
+    new_detail = ('<view class="small">套餐：{{detailOrder.package}}'
+                  '<text wx:if="{{page !== \'myOrders\' && page !== \'mySessionOrders\'}}">'
+                  '　·　{{role === \'photo\' ? \'本单收入\' : \'订单金额\'}} '
+                  '¥{{role === \'photo\' ? detailOrder.incomeText : detailOrder.amountText}}</text></view>')
+    text = text.replace(old_detail, new_detail)
+
+    # 5) 空字段不再留下悬空的分隔符（Coser 只填了日期/角色之一时最常见）
+    text = text.replace(
+        "{{item.bookingDayText || item.sessionRange}}　·　{{item.character}}　·　{{item.time}}",
+        "{{item.bookingDayText || item.sessionRange}}"
+        "{{item.character ? '　·　' + item.character : ''}}"
+        "{{item.time ? '　·　' + item.time : ''}}")
+    text = text.replace(
+        "{{order.character}}　·　{{order.time}}　·　{{order.package}}",
+        "{{order.character}}"
+        "{{order.time ? '　·　' + order.time : ''}}"
+        "{{order.package ? '　·　' + order.package : ''}}")
+
+    # 6) 结果页/详情：空值不再带出孤立的「·」，角色为空时给占位
+    text = text.replace(
+        "{{sessionName}} · {{slotChoice}}",
+        "{{sessionName}}{{slotChoice ? ' · ' + slotChoice : ''}}")
+    # 总价行不再重复张数（下方已有独立的「张数 / 妆面」行）
+    text = text.replace(
+        "{{packageName}}{{countLabel && !bookingIsMakeup ? ' · ' + countLabel : ''}}　·　总价 ¥{{totalText}}",
+        "{{packageName ? packageName + '　·　' : ''}}总价 ¥{{totalText}}")
+    text = text.replace(
+        "CN：{{detailOrder.cn}}　·　角色：{{detailOrder.character}}",
+        "CN：{{detailOrder.cn}}　·　角色：{{detailOrder.character || '未填写'}}")
+
+    # 6.1) 详情页日期标签跟随服务类型，避免化妆单写「拍摄日期」
+    text = text.replace(
+        '<view wx:if="{{detailOrder.dayText}}" class="small" style="margin-top:16rpx">拍摄日期：{{detailOrder.dayText}}</view>',
+        '<view wx:if="{{detailOrder.dayText}}" class="small" style="margin-top:16rpx">'
+        '{{detailOrder.serviceClass === \'makeup\' ? \'妆面日期\' : \'拍摄日期\'}}：'
+        '{{detailOrder.dayText}}</view>')
+
+    # 7) 场次卡的地点行：过长时省略，避免最后一行只剩一个字
+    text = text.replace(
+        '<view class="small">{{item.range}}　·　{{item.place}}</view>',
+        '<view class="small" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">'
+        '{{item.range}}　·　{{item.place}}</view>')
+
+    return text
+
+
 def main():
     wxml = open(os.path.join(SRC, 'pages', 'app', 'app.wxml'), encoding='utf-8').read()
     css = open(os.path.join(SRC, 'app.wxss'), encoding='utf-8').read()
@@ -49,7 +122,7 @@ def main():
 
     with open(os.path.join(OUT, 'template.js'), 'w', encoding='utf-8') as f:
         f.write('// 由 build.py 自动生成，请勿手改\n')
-        f.write('window.__WXML__ = ' + json.dumps(convert_wxml(wxml), ensure_ascii=False) + ';\n')
+        f.write('window.__WXML__ = ' + json.dumps(web_overrides(convert_wxml(wxml)), ensure_ascii=False) + ';\n')
 
     with open(os.path.join(OUT, 'wxss.css'), 'w', encoding='utf-8') as f:
         f.write('/* 由 build.py 自动生成：app.wxss 原样转换（rpx -> px） */\n')
