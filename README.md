@@ -77,6 +77,23 @@ python build.py     # 读取 ../comic-photo-miniapp 的 wxml / wxss
 
 ---
 
+## 摄影师 / 化妆师 数据隔离
+
+原型里的两类服务方数据是**完全隔离**的，规则与小程序一致：
+
+| 维度 | 隔离方式 |
+| --- | --- |
+| 场次 | 每个场次带 `owner`（`photo` / `makeup`），首页、排期、订单页只列出当前身份的场次 |
+| 筛选 | 所有服务方读取都经过 `providerSessions()` / `providerOrders()`，不再直接遍历 `state.sessions` / `state.orders` |
+| 套餐 / 方案 | `state.doc.photo` 与 `state.doc.makeup` 各存一份 `planNames` / `plans` / `activePlan`，同名方案互不干扰 |
+| 须知 / 问题 / 定金 | 同上，按身份各存一份；Coser 预约页按**场次归属**取，而不是按当前身份 |
+| 订单 | 订单带 `owner`，只出现在所属身份的收入统计与场次订单里；详情、改状态、取消、删除都有归属校验 |
+| 索引 | 切换身份时重置 `activeSession` / `orderSessionIndex` / 当前日期 / 草稿，避免沿用上一个身份的游标 |
+
+演示数据：摄影师的场次开单码 `K7M2QX`、`B3NR8T`（套餐「调色 / 精修」）；化妆师的场次开单码 `M4K7ZD`、`H8QW2N`（套餐「日常妆 / 漫展妆」）。在两个身份间来回切换，列表、套餐、须知、问题、定金规则都不会串。
+
+---
+
 ## 与原版的差异（只影响“能不能持久”，不影响界面与流程）
 
 | 项 | 原型 | 小程序 |
